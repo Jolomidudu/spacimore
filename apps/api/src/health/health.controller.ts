@@ -15,7 +15,7 @@ export class HealthController {
       example: { status: "ok" },
     },
   })
-  getHealth(): { status: string } {
+  getHealth(): Promise<{ status: "ok"; database: "ok" }> {
     return this.healthService.getStatus();
   }
 }

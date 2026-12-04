@@ -3,6 +3,12 @@ import { registerAs } from "@nestjs/config";
 export interface IdentitySecurityConfig {
   trustedOrigins: readonly string[];
   outboxEncryptionKey: Buffer;
+  jwtSigningKey: Buffer;
+  jwtIssuer: string;
+  jwtAudience: string;
+  accessTokenLifetimeSeconds: number;
+  sessionAbsoluteLifetimeSeconds: number;
+  sessionIdleLifetimeSeconds: number;
 }
 
 export function validateIdentitySecurityConfig(
@@ -25,10 +31,42 @@ export function validateIdentitySecurityConfig(
     );
   }
 
+  const jwtSigningSecret = environment.JWT_SIGNING_SECRET;
+  if (!jwtSigningSecret) {
+    throw new Error("JWT_SIGNING_SECRET must be configured.");
+  }
+  const jwtSigningKey = Buffer.from(jwtSigningSecret, "base64");
+  if (
+    jwtSigningKey.length !== 32 ||
+    jwtSigningKey.toString("base64") !== jwtSigningSecret
+  ) {
+    throw new Error(
+      "JWT_SIGNING_SECRET must be a base64-encoded 32-byte key.",
+    );
+  }
+
+  const jwtIssuer = environment.JWT_ISSUER?.trim();
+  const jwtAudience = environment.JWT_AUDIENCE?.trim();
+  if (!jwtIssuer) {
+    throw new Error("JWT_ISSUER must be configured.");
+  }
+  if (!jwtAudience) {
+    throw new Error("JWT_AUDIENCE must be configured.");
+  }
+
   const configuredOrigins = environment.AUTH_TRUSTED_ORIGINS;
 
   if (configuredOrigins === undefined || configuredOrigins.trim() === "") {
-    return { trustedOrigins: [], outboxEncryptionKey };
+    return {
+      trustedOrigins: [],
+      outboxEncryptionKey,
+      jwtSigningKey,
+      jwtIssuer,
+      jwtAudience,
+      accessTokenLifetimeSeconds: 10 * 60,
+      sessionAbsoluteLifetimeSeconds: 30 * 24 * 60 * 60,
+      sessionIdleLifetimeSeconds: 7 * 24 * 60 * 60,
+    };
   }
 
   const origins = configuredOrigins.split(",").map((value) => value.trim());
@@ -73,7 +111,16 @@ export function validateIdentitySecurityConfig(
     throw new Error("AUTH_TRUSTED_ORIGINS must not contain duplicates.");
   }
 
-  return { trustedOrigins: normalizedOrigins, outboxEncryptionKey };
+  return {
+    trustedOrigins: normalizedOrigins,
+    outboxEncryptionKey,
+    jwtSigningKey,
+    jwtIssuer,
+    jwtAudience,
+    accessTokenLifetimeSeconds: 10 * 60,
+    sessionAbsoluteLifetimeSeconds: 30 * 24 * 60 * 60,
+    sessionIdleLifetimeSeconds: 7 * 24 * 60 * 60,
+  };
 }
 
 export const identitySecurityConfig = registerAs(

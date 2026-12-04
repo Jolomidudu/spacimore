@@ -8,7 +8,7 @@ import {
 import { AppModule } from "./app.module.js";
 
 async function bootstrap(): Promise<void> {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, { rawBody: true });
   const configService = app.get(ConfigService);
   const port = Number(configService.get<string>("PORT") ?? 3001);
 
@@ -18,6 +18,22 @@ async function bootstrap(): Promise<void> {
 
   app.setGlobalPrefix("api/v1");
   app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true }));
+  app.enableCors({
+    origin: (
+      origin: string | undefined,
+      callback: (error: Error | null, allow?: boolean) => void,
+    ) => {
+      const trustedOrigins =
+        configService
+          .getOrThrow<readonly string[]>("identitySecurity.trustedOrigins");
+      if (!origin || trustedOrigins.includes(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(new Error("Origin is not allowed."), false);
+    },
+    credentials: true,
+  });
 
   const swaggerConfig = new DocumentBuilder()
     .setTitle("Spacimore API")

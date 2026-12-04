@@ -2,6 +2,7 @@ import * as argon2 from "argon2";
 import {
   BadRequestException,
   Injectable,
+  UnauthorizedException,
   ServiceUnavailableException,
 } from "@nestjs/common";
 import {
@@ -15,6 +16,7 @@ import { AuditLogService } from "../audit/audit-log.service.js";
 import { EmailDeliveryUnavailableError } from "../email/email-delivery.js";
 import { VerificationEmailOutboxService } from "../email/verification-email-outbox.service.js";
 import { SecurityPrimitives } from "../security/security-primitives.js";
+import { AccessTokenService } from "./access-token.service.js";
 
 const VERIFICATION_LIFETIME_MS = 30 * 60 * 1000;
 const RESEND_COOLDOWN_MS = 60 * 1000;
@@ -31,6 +33,7 @@ export class AuthService {
     private readonly auditLog: AuditLogService,
     private readonly securityPrimitives: SecurityPrimitives,
     private readonly emailOutbox: VerificationEmailOutboxService,
+    private readonly accessTokens?: AccessTokenService,
   ) {}
 
   async register(email: string, password: string): Promise<void> {
@@ -210,6 +213,346 @@ export class AuthService {
         transaction,
       );
     });
+  }
+
+  async login(
+    email: string,
+    password: string,
+    context: { userAgent?: string; ipAddress?: string },
+  ): Promise<{ accessToken: string; refreshToken: string }> {
+    const genericFailure = (): never => {
+      throw new UnauthorizedException(
+        "Email or password is invalid.",
+      );
+    };
+    const normalizedEmail = email.trim().toLowerCase();
+    const user = await this.prisma.user.findUnique({
+      where: { email: normalizedEmail },
+      select: {
+        id: true,
+        status: true,
+        emailVerifiedAt: true,
+        passwordCredential: {
+          select: { passwordHash: true, disabledAt: true },
+        },
+      },
+    });
+    if (
+      !user ||
+      user.status !== UserStatus.ACTIVE ||
+      user.emailVerifiedAt === null ||
+      !user.passwordCredential ||
+      user.passwordCredential.disabledAt !== null
+    ) {
+      throw new UnauthorizedException("Email or password is invalid.");
+    }
+
+    const validPassword = await argon2.verify(
+      user.passwordCredential.passwordHash,
+      password,
+    );
+    if (!validPassword) {
+      genericFailure();
+    }
+
+    const now = new Date();
+    const absoluteExpiresAt = new Date(
+      now.getTime() + 30 * 24 * 60 * 60 * 1000,
+    );
+    const idleExpiresAt = new Date(
+      now.getTime() + 7 * 24 * 60 * 60 * 1000,
+    );
+    const refreshExpiresAt =
+      idleExpiresAt < absoluteExpiresAt ? idleExpiresAt : absoluteExpiresAt;
+    const refreshToken = this.securityPrimitives.generateOpaqueToken();
+
+    return this.prisma.$transaction(async (transaction) => {
+      const session = await transaction.authSession.create({
+        data: {
+          userId: user.id,
+          createdAt: now,
+          lastSeenAt: now,
+          expiresAt: absoluteExpiresAt,
+          userAgent: context.userAgent?.slice(0, 512),
+          ipAddress: context.ipAddress,
+        },
+      });
+      await transaction.refreshToken.create({
+        data: {
+          sessionId: session.id,
+          tokenHash: this.securityPrimitives.digestOpaqueToken(refreshToken),
+          issuedAt: now,
+          expiresAt: refreshExpiresAt,
+        },
+      });
+      await this.auditLog.record(
+        {
+          actorType: AuditActorType.USER,
+          actorUserId: user.id,
+          action: "AUTH.LOGIN_SUCCEEDED",
+          targetType: "AuthSession",
+          targetId: session.id,
+          outcome: "SUCCESS",
+        },
+        transaction,
+      );
+      if (!this.accessTokens) {
+        throw new Error("Access token service is unavailable.");
+      }
+      const accessToken = await this.accessTokens.sign(user.id, session.id);
+      return { accessToken, refreshToken };
+    });
+  }
+
+  async refresh(
+    refreshToken: string,
+  ): Promise<{ accessToken: string; refreshToken: string }> {
+    if (!refreshToken) {
+      throw new UnauthorizedException("Refresh authentication is required.");
+    }
+    const tokenHash = this.securityPrimitives.digestOpaqueToken(refreshToken);
+    const now = new Date();
+
+    return this.prisma.$transaction(async (transaction) => {
+      const oldToken = await transaction.refreshToken.findUnique({
+        where: { tokenHash },
+        include: { session: true },
+      });
+      if (
+        oldToken &&
+        (oldToken.consumedAt !== null || oldToken.revokedAt !== null)
+      ) {
+        await this.revokeSessionForReuse(
+          transaction,
+          oldToken.sessionId,
+          oldToken.session.userId,
+          "REFRESH_TOKEN_REUSE",
+        );
+        throw new UnauthorizedException("Refresh authentication is invalid.");
+      }
+      if (
+        !oldToken ||
+        oldToken.expiresAt <= now ||
+        oldToken.session.revokedAt !== null ||
+        oldToken.session.expiresAt <= now ||
+        now.getTime() - (oldToken.session.lastSeenAt ?? oldToken.session.createdAt).getTime() >
+          7 * 24 * 60 * 60 * 1000
+      ) {
+        throw new UnauthorizedException("Refresh authentication is invalid.");
+      }
+
+      await transaction.$queryRaw`
+        SELECT "id" FROM "auth_sessions" WHERE "id" = ${oldToken.sessionId}::uuid FOR UPDATE
+      `;
+
+      const consumed = await transaction.refreshToken.updateMany({
+        where: {
+          id: oldToken.id,
+          sessionId: oldToken.sessionId,
+          consumedAt: null,
+          revokedAt: null,
+          expiresAt: { gt: now },
+        },
+        data: { consumedAt: now },
+      });
+      if (consumed.count !== 1) {
+        await this.revokeSessionForReuse(
+          transaction,
+          oldToken.sessionId,
+          oldToken.session.userId,
+          "REFRESH_TOKEN_REUSE",
+        );
+        throw new UnauthorizedException("Refresh authentication is invalid.");
+      }
+
+      const replacementToken = this.securityPrimitives.generateOpaqueToken();
+      const replacement = await transaction.refreshToken.create({
+        data: {
+          sessionId: oldToken.sessionId,
+          tokenHash:
+            this.securityPrimitives.digestOpaqueToken(replacementToken),
+          issuedAt: now,
+          expiresAt:
+            oldToken.session.expiresAt < new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000)
+              ? oldToken.session.expiresAt
+              : new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000),
+        },
+      });
+      await transaction.refreshToken.update({
+        where: { id: oldToken.id },
+        data: { replacedByTokenId: replacement.id },
+      });
+      await transaction.authSession.update({
+        where: { id: oldToken.sessionId },
+        data: { lastSeenAt: now },
+      });
+      await this.auditLog.record(
+        {
+          actorType: AuditActorType.USER,
+          actorUserId: oldToken.session.userId,
+          action: "AUTH.REFRESH_ROTATED",
+          targetType: "AuthSession",
+          targetId: oldToken.sessionId,
+          outcome: "SUCCESS",
+        },
+        transaction,
+      );
+      if (!this.accessTokens) {
+        throw new Error("Access token service is unavailable.");
+      }
+      const accessToken = await this.accessTokens.sign(
+        oldToken.session.userId,
+        oldToken.sessionId,
+      );
+      return { accessToken, refreshToken: replacementToken };
+    });
+  }
+
+  async logout(
+    principal: { id: string; sessionId: string },
+  ): Promise<void> {
+    const now = new Date();
+    await this.prisma.$transaction(async (transaction) => {
+      await transaction.authSession.updateMany({
+        where: { id: principal.sessionId, userId: principal.id, revokedAt: null },
+        data: { revokedAt: now, revokeReason: "LOGOUT" },
+      });
+      await transaction.refreshToken.updateMany({
+        where: { sessionId: principal.sessionId, revokedAt: null },
+        data: { revokedAt: now },
+      });
+      await this.auditLog.record(
+        {
+          actorType: AuditActorType.USER,
+          actorUserId: principal.id,
+          action: "AUTH.SESSION_LOGOUT",
+          targetType: "AuthSession",
+          targetId: principal.sessionId,
+          outcome: "SUCCESS",
+          metadata: { reasonCode: "SESSION_LOGOUT" },
+        },
+        transaction,
+      );
+    });
+  }
+
+  async logoutAll(userId: string): Promise<void> {
+    const now = new Date();
+    await this.prisma.$transaction(async (transaction) => {
+      const sessions = await transaction.authSession.findMany({
+        where: { userId, revokedAt: null },
+        select: { id: true },
+      });
+      await transaction.authSession.updateMany({
+        where: { userId, revokedAt: null },
+        data: { revokedAt: now, revokeReason: "LOGOUT_ALL" },
+      });
+      await transaction.refreshToken.updateMany({
+        where: {
+          sessionId: { in: sessions.map((session) => session.id) },
+          revokedAt: null,
+        },
+        data: { revokedAt: now },
+      });
+      await this.auditLog.record(
+        {
+          actorType: AuditActorType.USER,
+          actorUserId: userId,
+          action: "AUTH.LOGOUT_ALL",
+          targetType: "User",
+          targetId: userId,
+          outcome: "SUCCESS",
+          metadata: { reasonCode: "LOGOUT_ALL" },
+        },
+        transaction,
+      );
+    });
+  }
+
+  async me(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        email: true,
+        emailVerifiedAt: true,
+        status: true,
+        createdAt: true,
+        updatedAt: true,
+        roleAssignments: {
+          where: { revokedAt: null },
+          select: {
+            role: {
+              select: {
+                code: true,
+                permissions: {
+                  select: {
+                    permission: { select: { code: true } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!user) {
+      throw new UnauthorizedException("Authentication is required.");
+    }
+    const roles = [...new Set(user.roleAssignments.map(
+      (assignment) => assignment.role.code,
+    ))];
+    const isSuperAdmin = roles.includes("SUPER_ADMIN");
+    const permissions = isSuperAdmin
+      ? ["*"]
+      : [
+          ...new Set(
+            user.roleAssignments.flatMap((assignment) =>
+              assignment.role.permissions.map(
+                (rolePermission) => rolePermission.permission.code,
+              ),
+            ),
+          ),
+        ];
+    return {
+      id: user.id,
+      email: user.email,
+      emailVerifiedAt: user.emailVerifiedAt,
+      status: user.status,
+      createdAt: user.createdAt,
+      updatedAt: user.updatedAt,
+      roles,
+      permissions,
+    };
+  }
+
+  private async revokeSessionForReuse(
+    transaction: Prisma.TransactionClient,
+    sessionId: string,
+    userId: string,
+    reasonCode: "REFRESH_TOKEN_REUSE",
+  ): Promise<void> {
+    const now = new Date();
+    await transaction.authSession.updateMany({
+      where: { id: sessionId, userId, revokedAt: null },
+      data: { revokedAt: now, revokeReason: reasonCode },
+    });
+    await transaction.refreshToken.updateMany({
+      where: { sessionId, revokedAt: null },
+      data: { revokedAt: now },
+    });
+    await this.auditLog.record(
+      {
+        actorType: AuditActorType.USER,
+        actorUserId: userId,
+        action: "AUTH.REFRESH_TOKEN_REUSE",
+        targetType: "AuthSession",
+        targetId: sessionId,
+        outcome: "REJECTED",
+        metadata: { reasonCode },
+      },
+      transaction,
+    );
   }
 
   async resendVerification(email: string): Promise<void> {

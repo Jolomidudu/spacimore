@@ -125,3 +125,40 @@ migrations already applied to that dedicated test database. It rejects remote
 hosts so it cannot target Neon or production. The suite is not run unless this
 test-only URL is explicitly configured. Run it with
 `pnpm --dir apps/api test -- --runTestsByPath test/verification-email-outbox.postgres.e2e-spec.ts`.
+
+## Authentication sessions
+
+The login endpoint verifies an active, verified account and its Argon2id
+password credential, then creates an `AuthSession` and a hashed `RefreshToken`
+transactionally. Generic authentication failures do not reveal account state.
+
+Access credentials are signed HS256 JWTs with a 10-minute lifetime. JWTs use
+`JWT_SIGNING_SECRET`, `JWT_ISSUER`, and `JWT_AUDIENCE`, and contain subject,
+session ID, token type, issued-at, and expiration claims only.
+
+The access guard validates bearer credentials, issuer, audience, algorithm,
+expiration, token type, session revocation, absolute lifetime, and seven-day
+idle lifetime. It populates `request.user` only after all checks succeed. M2
+vendor and admin controllers execute this guard before the principal and
+permission guards.
+
+Refresh accepts the HttpOnly `spacimore_refresh` cookie or an API/mobile
+refresh-token body. Refresh rotates the opaque token, stores only its SHA-256
+digest, resets idle activity, and revokes the session when reuse is detected.
+Web JSON responses return only the access token. Native/API clients may receive
+a refresh token through the explicit API response mode.
+
+The web access token remains in memory and must not be persisted in browser
+storage. Logout revokes the current session; logout-all revokes every active
+session for the user.
+
+Required environment variables:
+
+- `EMAIL_OUTBOX_ENCRYPTION_KEY`
+- `JWT_SIGNING_SECRET`
+- `JWT_ISSUER`
+- `JWT_AUDIENCE`
+- `AUTH_TRUSTED_ORIGINS`
+
+`JWT_SIGNING_SECRET` must be a canonical base64-encoded 32-byte key distinct
+from `EMAIL_OUTBOX_ENCRYPTION_KEY`.

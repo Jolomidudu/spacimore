@@ -1,6 +1,7 @@
 import * as argon2 from "argon2";
 import { jest } from "@jest/globals";
 import { INestApplication, ValidationPipe } from "@nestjs/common";
+import { ConfigService } from "@nestjs/config";
 import { Test } from "@nestjs/testing";
 import request from "supertest";
 import {
@@ -14,6 +15,9 @@ import { AuditLogService } from "../src/identity/audit/audit-log.service.js";
 import { EmailDeliveryUnavailableError } from "../src/identity/email/email-delivery.js";
 import { VerificationEmailOutboxService } from "../src/identity/email/verification-email-outbox.service.js";
 import { SecurityPrimitives } from "../src/identity/security/security-primitives.js";
+import { TrustedOriginGuard } from "../src/identity/security/trusted-origin.guard.js";
+import { AccessAuthGuard } from "../src/identity/security/access-auth.guard.js";
+import { AuthenticatedPrincipalGuard } from "../src/identity/security/authenticated-principal.guard.js";
 import { PrismaService } from "../src/database/prisma.service.js";
 
 const USER_ID = "123e4567-e89b-42d3-a456-426614174000";
@@ -436,8 +440,24 @@ describe("Identity lifecycle HTTP endpoints", () => {
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
       controllers: [AuthController],
-      providers: [{ provide: AuthService, useValue: authService }],
-    }).compile();
+      providers: [
+        { provide: AuthService, useValue: authService },
+        TrustedOriginGuard,
+        {
+          provide: ConfigService,
+          useValue: new ConfigService({
+            identitySecurity: {
+              trustedOrigins: ["http://localhost:3000"],
+            },
+          }),
+        },
+      ],
+    })
+      .overrideGuard(AccessAuthGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(AuthenticatedPrincipalGuard)
+      .useValue({ canActivate: () => true })
+      .compile();
 
     app = moduleRef.createNestApplication();
     app.setGlobalPrefix("api/v1");

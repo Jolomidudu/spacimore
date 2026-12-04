@@ -2,8 +2,12 @@
 
 ## Status and scope
 
-This document is a design proposal for the first Spacimore marketplace
-database. It does not create a database, Prisma schema, or migration.
+This document is a design proposal for Spacimore's marketplace database. It
+does not create a database, Prisma schema, or migration. The detailed
+approved MVP entities and checkout relationships below describe the initial
+Goods Marketplace. The other ecosystems are planned with separate
+domain-specific transaction records and must not be forced into the goods
+order model.
 
 The selected database is Neon Cloud PostgreSQL. The NestJS API in `apps/api`
 will access it through Prisma as part of the existing modular monolith.
@@ -11,8 +15,10 @@ Next.js and future Flutter clients use the versioned API; database credentials
 and data access remain server-side.
 
 The initial schema should favor a small relational core, explicit ownership,
-and reliable order and money records. A domain listed as “later” below is
-designed for, not a requirement to build in the first release.
+and reliable transaction and money records. A domain listed as “later” below
+is designed for, not a requirement to build in the first release. The master
+product architecture covers Goods, Services, Storage, Affiliate & Marketing,
+and Agents ecosystems; delivery remains phased.
 
 ## Approved MVP decisions
 
@@ -29,20 +35,28 @@ completed implementation:
 3. Paystack is the initial customer payment provider. Paystack is also the
    planned vendor payout provider, subject to its supported payout capabilities.
 4. Vendor onboarding supports both individuals and registered businesses.
-5. A user can have multiple roles; becoming a vendor does not require a second
-   user account.
-6. A vendor can own multiple stores.
-7. One checkout can include products from multiple stores.
-8. A checkout creates one parent order and separate vendor/store suborders for
-   fulfillment and operational status tracking.
-9. Refunds support order-item-level tracking, including the items and
-   quantities covered by a refund.
-10. Commission configuration can target a vendor or a category. The effective
+5. One user account supports all five ecosystems. Global roles are staff-only
+    (`SUPER_ADMIN`, `ADMIN`, `OPERATIONS`, `CUSTOMER_SUPPORT`); marketplace
+    capabilities are specialized profiles, not global roles.
+6. Email is the registration and login identifier. Separate credentials from
+    User; password hashes use Argon2id.
+7. Support multiple authenticated sessions, rotating hashed refresh tokens,
+    replay detection, individual logout, and logout-all.
+8. Business membership is scoped to its business. A future VendorProfile may
+    be owned by either a User or a Business, never both, and one User may be
+    associated with multiple vendor profiles.
+9. A vendor can own multiple stores.
+10. One checkout can include products from multiple stores.
+11. A checkout creates one parent order and separate vendor/store suborders for
+    fulfillment and operational status tracking.
+12. Refunds support order-item-level tracking, including the items and
+    quantities covered by a refund.
+13. Commission configuration can target a vendor or a category. The effective
     commission terms used are snapshotted on each order item.
-11. Inventory is tracked per product and warehouse.
-12. Financial records use an append-only double-entry ledger; balances are
+14. Inventory is tracked per product and warehouse.
+15. Financial records use an append-only double-entry ledger; balances are
     derived from posted entries, not stored as the only source of truth.
-13. Vendor settlements require administrative approval in the MVP. Approval,
+16. Vendor settlements require administrative approval in the MVP. Approval,
     rejection, payout processing, and their actors/timestamps must be
     auditable.
 
@@ -50,18 +64,72 @@ Future multi-country support is a design constraint, not an MVP feature:
 retain country and currency explicitly, and define jurisdiction-specific
 currency, tax, payment, KYC, and retention rules before expanding.
 
-## Domains and rollout
+## Ecosystem data boundaries
+
+The shared relational database does not imply one universal transaction
+table. Keep ownership and lifecycle in the domain that defines the business
+concept:
+
+| Ecosystem | Domain records (planned) | Shared platform links |
+|---|---|---|
+| Goods | Vendor, Store, Product, Inventory, Cart, parent Order, VendorOrder, OrderItem, shipment/fulfillment, return/refund allocations | User/profile, location, media, payment, ledger, commission, settlement, audit |
+| Services | Professional profile, service listing/package, quote request, booking/service order, completion | User/profile, verification, location, media, payment, ledger, review/dispute, audit |
+| Storage | Storage owner, facility, listing, unit or capacity allocation, reservation, rental agreement/period, occupancy | User/profile, verification, location, media, payment, ledger, notifications, dispute, audit |
+| Affiliate & Marketing | Affiliate profile, campaign/offer, enrollment, tracking/attribution, conversion, commission event | User/profile, verified source transaction, ledger, settlement, fraud/support, audit |
+| Agents | Agent profile, owner relationship, mandate/authorization, managed listing, lead, appointment, approved compensation reference | User/profile, business membership, resource authorization, media, audit, financial engine |
+
+These are domain design boundaries, not instructions to create all entities
+now. Affiliate conversions and agent compensation are source-linked events,
+not universal orders. Payment, ledger, audit, and other shared records should
+retain explicit domain/source references and enforce authorization at the
+backend boundary.
+
+Storage capacity needs a product decision before schema design: fixed
+individually bookable units are easier to identify and lock, while divisible
+capacity can represent flexible space but needs explicit units of measure,
+allocation, and concurrency rules. Whichever model is approved must prevent
+overlapping or excess reservations. Do not equate facility, listing, unit,
+capacity allocation, and rental booking.
+
+## Shared identity foundation
+
+The approved identity design uses one ecosystem-neutral User account across
+all five ecosystems. Email is the registration and login identifier.
+Credentials, sessions/refresh-token history, global staff authorization,
+business identity/membership, and security audit are separate concerns.
+Global roles are limited to `SUPER_ADMIN`, `ADMIN`, `OPERATIONS`, and
+`CUSTOMER_SUPPORT`; marketplace capabilities are represented by specialized
+profiles in their ecosystem modules, not global roles.
+
+The initial identity design includes User, PasswordCredential,
+VerificationChallenge, AuthSession, RefreshToken, Role, Permission,
+RolePermission, UserRole, Business, BusinessMembership, and AuditLog.
+Refresh-token rotation uses hashed token values, retained lineage,
+transactional conditional consumption, and reuse-triggered session
+revocation. Audit records are append-only and exclude credential/token
+material.
+
+Do not include marketplace profiles in the identity migration. A future
+VendorProfile supports either a User owner or a Business owner, never both;
+one user may own or be associated with multiple vendor profiles. Business
+membership is scoped to its business and does not by itself establish
+ownership of every associated marketplace resource. Field-level design,
+relationships, custom constraints, security, and unresolved policies are
+specified in [Identity Schema Design](./IDENTITY_SCHEMA_DESIGN.md).
+
+## Goods MVP domains and rollout
 
 | Domain | MVP scope | Later scope |
 |---|---|---|
-| Identity and authentication | `User`, credential hash, verified contact state, session/refresh-token records when authentication is implemented | Additional identity providers and recovery history |
-| Roles and permissions | `Role`, `UserRole`; one user may have multiple roles, enforced server-side | `Permission` and role-permission assignments if roles prove insufficient |
-| Vendor onboarding and verification | `Vendor` with individual or registered-business type, verification status and reviewed KYC metadata | Multiple vendor members, complex review history, automated checks |
+| Identity and authentication | `User`, separate Argon2id `PasswordCredential`, email `VerificationChallenge`, `AuthSession`, and rotating hashed `RefreshToken` history when authentication is implemented | Additional identity providers and recovery history |
+| Roles and permissions | Global staff `Role`, `Permission`, `RolePermission`, and audited `UserRole`; marketplace capabilities use ecosystem profiles | Additional staff permission granularity as required |
+| Business identity and membership | `Business` and business-scoped `BusinessMembership`; vendor ownership may later be by a User or Business | Detailed business verification, staff delegation, and ownership-transfer workflows |
+| Vendor onboarding and verification | Goods-domain `VendorProfile` supports individual or registered-business ownership; multiple profiles per user are allowed; verification is purpose/profile-scoped | Complex review history and automated checks |
 | Vendor stores | Multiple `Store`s owned by one vendor | Multiple store staff, store operating schedules |
-| Product catalogue | `Product`, store ownership, status, SKU, price, category | Variants, product moderation history, search projections |
+| Product catalogue | `Product`, store ownership, status, SKU, price, category, and category-relevant variants | Product moderation history and search projections beyond initial PostgreSQL search |
 | Categories | Hierarchical `Category`; one primary category per MVP product | Product-to-many-category join if validated as needed |
 | Product images and attributes | Ordered `ProductImage` object references and `ProductAttribute` values | Rich media processing and variant-defining attributes |
-| Inventory and warehouses | `Warehouse`, `Inventory` unique per product and warehouse | Stock movement history, reservations/holds |
+| Inventory and warehouses | `Warehouse`, `Inventory` unique per product and warehouse, and checkout-safe reservations | Additional movement detail and advanced warehouse optimization |
 | Shopping carts | One active `Cart` per user, `CartItem` | Guest carts and cart history |
 | Wishlists | `Wishlist`, `WishlistItem` | Multiple named lists and sharing |
 | Customer addresses | `Address` owned by a user; order copies a delivery-address snapshot | Address validation/enrichment history |
@@ -75,6 +143,10 @@ currency, tax, payment, KYC, and retention rules before expanding.
 | Notifications | Later; notification/outbox records only when delivery is implemented | Preferences, channel delivery attempts and templates |
 | Audit logs | MVP for security-sensitive changes and all financial state transitions | Broader business-event retention and analytics |
 | Platform settings | Later or a small, audited settings table if operations require runtime configuration | Typed settings history and scoped overrides |
+| Services Marketplace | Later; professional profile and approved fixed-price/quote workflow after policy definition | Additional service pricing models, scheduling, completion and dispute rules |
+| Storage Marketplace | Later; storage-owner, facility/listing and reservation design after capacity policy approval | Fixed-unit or divisible-capacity allocation, rental operations, access and retrieval |
+| Affiliate & Marketing | Later; no attribution or commission policy assumed | Campaigns, tracking, conversions, fraud controls and affiliate settlements |
+| Agents Marketplace | Later; scoped owner-agent authorization before managed listings | Leads, appointments, offers, and policy-approved compensation records |
 
 Authentication tokens and KYC documents are sensitive. Store token hashes and
 document metadata/object-storage keys, not raw refresh tokens or document
@@ -82,9 +154,14 @@ contents, in ordinary relational records.
 
 ## Core entity relationships
 
-- One `User` may have many `Role`s through `UserRole`. A vendor owner is the
-  same user account, associated with a `Vendor`; becoming a vendor does not
-  create a second shopper account.
+- One `User` may have global staff roles through `UserRole`. A vendor owner is
+  the same account, associated with a later goods-domain `VendorProfile`;
+  becoming a vendor does not create a second account. A user may be associated
+  with multiple vendor profiles, and a profile may instead be owned by a
+  business.
+- Global roles represent staff authorization only. Marketplace participation
+  is expressed by ecosystem profiles. Neither a role nor a business
+  membership alone proves resource ownership or unrestricted access.
 - A `Vendor` owns many `Store`s. Each `Store` has many `Product`s.
 - A `Vendor` records whether onboarding is for an individual or registered
   business. Verification requirements may differ by type, but those rules
@@ -105,9 +182,35 @@ contents, in ordinary relational records.
 - Vendor earnings are attributed to order items. Commissions, refunds,
   adjustments, and settlements are recorded in the ledger; settlements are
   not computed from a mutable balance field.
+- These `Order`, `VendorOrder`, and `OrderItem` relationships are the Goods
+  Marketplace transaction model. Service bookings/service orders and storage
+  rentals need their own state and records; affiliate conversions and agent
+  compensation reference source transactions or mandates rather than being
+  modeled as goods orders.
 
 See [Entity Relationships](./ENTITY_RELATIONSHIP.md) for Mermaid diagrams and
 [the Data Dictionary](./DATA_DICTIONARY.md) for proposed fields and constraints.
+
+## Shared platform financial integration
+
+The append-only double-entry ledger is shared financial infrastructure, not a
+reason to collapse all ecosystem activity into one order. Goods orders,
+service bookings/orders, and storage rentals retain domain-specific
+transaction records and status transitions. Affiliate conversions and agent
+compensation are separately identifiable events linked to a qualifying,
+verified source transaction or approved mandate/agreement.
+
+Payment attempts, provider events, ledger journals, commission events,
+refunds/adjustments, payouts, settlements, and reconciliation records must
+carry the appropriate domain/source reference, currency, idempotency
+identifier, and audit context. Apply each domain's approved eligibility,
+refund, cancellation, and commission rules before posting financial
+entitlements. Use compensating entries for corrections; never make mutable
+balances the only source of truth.
+
+No service, storage, affiliate, or agent commission rate, attribution window,
+tax treatment, settlement timeline, or legal policy is implied. Add only the
+records required by an approved ecosystem phase.
 
 ## PostgreSQL and Prisma standards
 
@@ -129,9 +232,10 @@ See [Entity Relationships](./ENTITY_RELATIONSHIP.md) for Mermaid diagrams and
 
 At minimum, enforce:
 
-- normalized user email uniqueness; normalized phone uniqueness when present;
-- `(user_id, role_id)` uniqueness;
-- vendor owner uniqueness for the MVP one-owner model;
+- canonicalized user email uniqueness;
+- active `(user_id, role_id)` uniqueness for staff-role grants;
+- no unique constraint on a future vendor profile's `owner_user_id`; enforce
+  exactly one of `owner_user_id` or `business_id` with a check constraint;
 - `(store_id, sku)` uniqueness;
 - `(product_id, position)` for image ordering and
   `(product_id, normalized_name)` for attribute uniqueness;
@@ -306,8 +410,8 @@ successful API response as proof that a payout ultimately settled.
 
 ## Remaining implementation decisions
 
-The following details remain open; the approved provider, currency, and
-marketplace relationships above should not be reopened as undecided:
+The following details remain open; the approved provider, currency, and Goods
+Marketplace relationships above should not be reopened as undecided:
 
 1. Confirm which Paystack payment and payout capabilities are enabled for the
    business, the exact webhook signature/event handling, verification calls,
@@ -326,16 +430,32 @@ marketplace relationships above should not be reopened as undecided:
     refunds are allocated across vendor/store suborders and their items.
 6. Define inventory reservation/expiry, oversell handling, and warehouse
     operating rules.
-7. Confirm whether one user may own multiple `Vendor` profiles. The current
-    relationship proposal has one owner per vendor and a unique vendor owner,
-    which would limit each user to one vendor; the approved ability to own
-    multiple stores per vendor is unaffected.
-8. Define individual versus registered-business verification evidence,
+7. Define individual versus registered-business verification evidence,
     document storage, reviewer access, and retention.
-9. Decide launch requirements for coupons/promotions, reviews, notifications,
+8. Decide launch requirements for coupons/promotions, reviews, notifications,
     and shipment tracking.
-10. Define privacy, financial-record, and audit retention/anonymization periods
+9. Define privacy, financial-record, and audit retention/anonymization periods
     for Nigeria and future jurisdictions.
+10. Define service pricing models and booking, completion, cancellation,
+    refund, dispute, and payout-eligibility policies.
+11. Choose storage fixed-unit versus divisible-capacity semantics, units of
+    measure, reservation expiry, conflict/oversubscription controls, and
+    access, liability, and cancellation policies.
+12. Define affiliate enrollment and eligible transaction types, attribution
+    method/window, commission and reversal policies, fraud controls, and
+    settlement eligibility.
+13. Define agent mandate/legal form, resource/action scope, owner relationship,
+    revocation, dispute responsibilities, and compensation policy.
+14. Define business registration evidence, business membership roles,
+    ownership transfer, and whether a business may own multiple profiles of
+    each ecosystem. Identity-profile linkage and vendor owner cardinality are
+    approved; these remaining business policies are not.
 
 These are implementation and policy details, not reasons to treat the
-approved decisions as undecided or to build speculative tables.
+approved Goods Marketplace decisions as undecided or to build speculative
+tables. Resolve each ecosystem's policies before modeling or implementing its
+transaction workflows.
+
+For identity lifecycle and authentication decisions, use the more detailed
+approved/proposed distinction in
+[Identity Schema Design](./IDENTITY_SCHEMA_DESIGN.md).

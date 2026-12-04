@@ -34,6 +34,42 @@ const SAFE_METADATA_VALUES = {
     "User",
     "UserRole",
     "VerificationChallenge",
+    "VendorApplication",
+    "VendorApplicationReview",
+    "VendorProfile",
+    "Store",
+    "StoreMembership",
+    "Category",
+    "Brand",
+    "AttributeDefinition",
+    "AttributeOption",
+    "CategoryAttribute",
+    "VariationDefinition",
+    "VariationOption",
+    "CategoryVariationRule",
+    "CatalogProduct",
+    "CatalogProductVariant",
+    "ProductListing",
+    "ListingVariant",
+    "CatalogProductMedia",
+    "ListingMedia",
+    "InventoryLocation",
+    "InventoryBalance",
+    "InventoryMovement",
+    "UserAddress",
+    "MarketplaceOrder",
+    "VendorSuborder",
+    "OrderItem",
+    "CheckoutIdempotency",
+    "InventoryReservation",
+    "PaymentAttempt",
+    "PaymentWebhookEvent",
+    "PaymentDiscrepancy",
+    "Refund",
+    "RefundEvent",
+    "ReconciliationRun",
+    "LogisticsShipment",
+    "LogisticsShipmentEvent",
   ],
   roleCode: [
     "ADMIN",
@@ -99,18 +135,43 @@ export function sanitizeAuditMetadata(
   const sanitized: Record<string, string | number> = {};
 
   for (const [key, value] of Object.entries(metadata)) {
-    if (key === "resourceId" || key === "businessId" || key === "sessionId") {
+    if (
+      key === "resourceId" ||
+      key === "businessId" ||
+      key === "sessionId" ||
+      key === "storeId" ||
+      key === "listingVariantId" ||
+      key === "inventoryLocationId" ||
+      key === "inventoryBalanceId" ||
+      key === "inventoryMovementId" ||
+      key === "orderId" ||
+      key === "suborderId" ||
+      key === "orderItemId" ||
+      key === "reservationId" ||
+      key === "paymentAttemptId" ||
+      key === "refundId" ||
+      key === "reconciliationRunId" ||
+      key === "discrepancyId" ||
+      key === "sourceId"
+    ) {
       if (typeof value === "string" && UUID_PATTERN.test(value)) {
         sanitized[key] = value;
       }
       continue;
     }
 
-    if (key === "attemptCount") {
+    if (
+      key === "attemptCount" ||
+      key === "quantityDelta" ||
+      key === "onHandBefore" ||
+      key === "onHandAfter" ||
+      key === "lowStockThreshold" ||
+      key === "itemCount"
+    ) {
       if (
         typeof value === "number" &&
         Number.isSafeInteger(value) &&
-        value >= 0
+        (key === "quantityDelta" || value >= 0)
       ) {
         sanitized[key] = value;
       }
@@ -169,6 +230,34 @@ export function sanitizeAuditMetadata(
       typeof value === "string" &&
       isAllowedValue(value, SAFE_METADATA_VALUES.failureCode)
     ) {
+      sanitized[key] = value;
+      continue;
+    }
+
+    if (
+      (key === "moderationStatus" ||
+        key === "publicationStatus" ||
+        key === "previousModerationStatus" ||
+        key === "previousPublicationStatus" ||
+        key === "previousStatus" ||
+        key === "newStatus" ||
+        key === "moderationAction") &&
+      typeof value === "string"
+    ) {
+      sanitized[key] = value;
+      continue;
+    }
+
+    if (
+      key === "moderationReason" &&
+      typeof value === "string" &&
+      value.length <= 500
+    ) {
+      sanitized[key] = value;
+      continue;
+    }
+
+    if (key === "reason" && typeof value === "string" && value.length <= 255) {
       sanitized[key] = value;
     }
   }

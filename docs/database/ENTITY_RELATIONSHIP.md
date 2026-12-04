@@ -11,34 +11,190 @@ currency fields. Vendor settlements require admin approval. See
 [Database Architecture](./DATABASE_ARCHITECTURE.md) for all approved
 decisions and remaining implementation details.
 
-## Identity, vendors, and catalogue
+## Identity, authentication, and access control
+
+The identity diagram below is the approved logical design, not a deployed
+Prisma schema. Marketplace profiles are intentionally excluded from the
+initial identity migration. Only staff roles are global; business membership
+is scoped to a business, and resource ownership remains in its ecosystem
+domain.
 
 ```mermaid
 erDiagram
     USER {
         uuid id PK
         string email UK
-        string password_hash
+        string status
+        datetime email_verified_at
         datetime created_at
+    }
+    PASSWORD_CREDENTIAL {
+        uuid user_id PK, FK
+        string password_hash
+        datetime password_changed_at
+        datetime disabled_at
+    }
+    VERIFICATION_CHALLENGE {
+        uuid id PK
+        uuid user_id FK
+        string purpose
+        string token_hash UK
+        datetime expires_at
+        datetime consumed_at
+    }
+    AUTH_SESSION {
+        uuid id PK
+        uuid user_id FK
+        datetime expires_at
+        datetime revoked_at
+    }
+    REFRESH_TOKEN {
+        uuid id PK
+        uuid session_id FK
+        string token_hash UK
+        uuid replaced_by_token_id FK
+        datetime expires_at
+        datetime consumed_at
+        datetime revoked_at
     }
     ROLE {
         uuid id PK
         string code UK
+        boolean is_system
+    }
+    PERMISSION {
+        uuid id PK
+        string code UK
+        boolean is_system
+    }
+    ROLE_PERMISSION {
+        uuid role_id PK, FK
+        uuid permission_id PK, FK
     }
     USER_ROLE {
-        uuid user_id PK, FK
-        uuid role_id PK, FK
-        datetime assigned_at
-    }
-    VENDOR {
         uuid id PK
-        uuid owner_user_id FK, UK
+        uuid user_id FK
+        uuid role_id FK
+        uuid assigned_by_user_id FK
+        datetime assigned_at
+        datetime revoked_at
+    }
+    BUSINESS {
+        uuid id PK
+        string legal_name
+        string country_code
+        string status
+        uuid created_by_user_id FK
+    }
+    BUSINESS_MEMBERSHIP {
+        uuid id PK
+        uuid business_id FK
+        uuid user_id FK
+        string membership_role
+        string status
+        datetime accepted_at
+        datetime revoked_at
+    }
+    AUDIT_LOG {
+        uuid id PK
+        uuid actor_user_id FK
+        string action
+        string target_type
+        uuid target_id
+        datetime occurred_at
+    }
+
+    USER ||--o| PASSWORD_CREDENTIAL : authenticates_with
+    USER ||--o{ VERIFICATION_CHALLENGE : receives
+    USER ||--o{ AUTH_SESSION : opens
+    AUTH_SESSION ||--|{ REFRESH_TOKEN : token_history
+    REFRESH_TOKEN o|--o| REFRESH_TOKEN : replaced_by
+    USER ||--o{ USER_ROLE : receives_staff_grant
+    ROLE ||--o{ USER_ROLE : assigned
+    ROLE ||--o{ ROLE_PERMISSION : grants
+    PERMISSION ||--o{ ROLE_PERMISSION : included_in
+    USER ||--o{ BUSINESS_MEMBERSHIP : joins
+    BUSINESS ||--o{ BUSINESS_MEMBERSHIP : has_members
+    USER ||--o{ BUSINESS : creates
+    USER o|--o{ AUDIT_LOG : performs
+```
+
+## Canonical catalogue
+
+```mermaid
+erDiagram
+    CATEGORY ||--o{ CATALOG_PRODUCT : categorizes
+    BRAND o|--o{ CATALOG_PRODUCT : brands
+    CATALOG_PRODUCT ||--o{ CATALOG_PRODUCT_VARIANT : has
+    CATALOG_PRODUCT_VARIANT ||--|{ CATALOG_PRODUCT_VARIANT_OPTION : has
+    VARIATION_DEFINITION ||--o{ CATALOG_PRODUCT_VARIANT_OPTION : defines
+    VARIATION_OPTION ||--o{ CATALOG_PRODUCT_VARIANT_OPTION : selects
+    CATEGORY ||--o{ CATEGORY_ATTRIBUTE : configures
+    ATTRIBUTE_DEFINITION ||--o{ CATEGORY_ATTRIBUTE : is_associated
+    CATALOG_PRODUCT ||--o{ CATALOG_PRODUCT_ATTRIBUTE_VALUE : has
+    ATTRIBUTE_DEFINITION ||--o{ CATALOG_PRODUCT_ATTRIBUTE_VALUE : defines
+    CATALOG_PRODUCT_ATTRIBUTE_VALUE ||--o{ CATALOG_PRODUCT_MULTI_OPTION : has
+    ATTRIBUTE_OPTION ||--o{ CATALOG_PRODUCT_MULTI_OPTION : selects
+    CATALOG_PRODUCT ||--o{ CATALOG_PRODUCT_MEDIA : includes
+    CATALOG_PRODUCT_VARIANT o|--o{ CATALOG_PRODUCT_MEDIA : includes
+```
+
+The audit actor relation is optional because system events have no user FK.
+The database requires `actor_type = USER` with a non-null `actor_user_id`, or
+`actor_type = SYSTEM` with a null `actor_user_id`; unknown/unattributed actor
+types are not represented. The AuditLog actor FK uses `RESTRICT` to preserve
+immutable attribution.
+
+Email is the registration/login identifier. `PasswordCredential` contains an
+Argon2id hash only. Refresh-token rows contain hashes and rotation lineage;
+concurrent refresh is controlled by conditional token consumption and a
+transaction. The approved staff roles are `SUPER_ADMIN`, `ADMIN`,
+`OPERATIONS`, and `CUSTOMER_SUPPORT`; marketplace capabilities are profiles,
+not global roles. See [Identity Schema Design](./IDENTITY_SCHEMA_DESIGN.md)
+for attributes, lifecycle, indexes, delete behavior, and custom SQL
+constraints.
+
+## Goods ownership, vendors, and catalogue
+
+The detailed proposed relationships are in
+[Catalogue and Inventory Design](../product/CATALOGUE_AND_INVENTORY_DESIGN.md).
+The relationship model separates the canonical catalogue product from vendor
+store listings, listing variants/SKUs, and inventory. The compact diagram
+below is historical compatibility context and must not be interpreted as a
+direction to merge these concepts.
+
+For the implemented Phase 2.5 API, `STORE` owns `PRODUCT_LISTING` rows for
+one `CATALOG_PRODUCT`; each listing may own `LISTING_VARIANT` rows that
+optionally reference `CATALOG_PRODUCT_VARIANT`. `VENDOR_SKU` is unique within
+the store, while canonical variant mappings are unique within the listing.
+Listing and variant lifecycle remain independent of inventory balances.
+For media, `CatalogProductMedia` belongs to a canonical product and may
+optionally associate with a canonical variant. `ListingMedia` belongs only to
+a `ProductListing`, keeping listing images store-scoped. Both models carry
+object keys, content metadata, deterministic position and primary-image state;
+binary image data is not stored in PostgreSQL.
+
+```mermaid
+erDiagram
+    USER {
+        uuid id PK
+        string email UK
+    }
+    BUSINESS {
+        uuid id PK
+        string legal_name
+        string status
+    }
+    VENDOR_PROFILE {
+        uuid id PK
+        uuid owner_user_id FK
+        uuid business_id FK
         string onboarding_type
         string status
     }
     VENDOR_VERIFICATION {
         uuid id PK
-        uuid vendor_id FK
+        uuid vendor_profile_id FK
         string status
         string document_object_key
     }
@@ -86,11 +242,10 @@ erDiagram
         int available_quantity
     }
 
-    USER ||--o{ USER_ROLE : has
-    ROLE ||--o{ USER_ROLE : assigned
-    USER ||--o| VENDOR : owns
-    VENDOR ||--o{ VENDOR_VERIFICATION : undergoes
-    VENDOR ||--o{ STORE : owns
+    USER ||--o{ VENDOR_PROFILE : may_own
+    BUSINESS ||--o{ VENDOR_PROFILE : may_own
+    VENDOR_PROFILE ||--o{ VENDOR_VERIFICATION : undergoes
+    VENDOR_PROFILE ||--o{ STORE : owns
     STORE ||--o{ PRODUCT : lists
     CATEGORY o|--o{ CATEGORY : parent_of
     CATEGORY ||--o{ PRODUCT : classifies
@@ -101,10 +256,14 @@ erDiagram
     PRODUCT ||--o{ INVENTORY : stocked_as
 ```
 
-In the MVP, a vendor has one owner user; a user may own zero or one vendor.
-Vendor staff/membership is intentionally a later join model. A product has one
-primary category; a category may have a parent category. Inventory is separate
-from product descriptions and is unique for each warehouse/product pair.
+`VENDOR_PROFILE` is a future Goods-domain profile, not an identity-migration
+entity. Exactly one of `owner_user_id` and `business_id` must be non-null.
+There is no unique constraint on `owner_user_id`: one user may own multiple
+vendor profiles. Business ownership does not imply that every business member
+can administer every profile; domain authorization must check the relevant
+membership and resource scope. A product has one primary category; a category
+may have a parent category. Inventory is separate from product descriptions
+and is unique for each warehouse/product pair.
 
 ## Customer, checkout, and fulfillment
 

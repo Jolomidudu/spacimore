@@ -80,15 +80,28 @@ describe("Identity security primitives", () => {
 
 describe("Identity security configuration", () => {
   const encryptionKey = Buffer.alloc(32).toString("base64");
+  const jwtSigningSecret = Buffer.alloc(32, 1).toString("base64");
+  const jwtConfig = {
+    JWT_SIGNING_SECRET: jwtSigningSecret,
+    JWT_ISSUER: "spacimore-api",
+    JWT_AUDIENCE: "spacimore-web",
+  };
 
   it("defaults to no trusted origins", () => {
     expect(
       validateIdentitySecurityConfig({
         EMAIL_OUTBOX_ENCRYPTION_KEY: encryptionKey,
+        ...jwtConfig,
       }),
     ).toEqual({
       trustedOrigins: [],
       outboxEncryptionKey: Buffer.alloc(32),
+      jwtSigningKey: Buffer.alloc(32, 1),
+      jwtIssuer: "spacimore-api",
+      jwtAudience: "spacimore-web",
+      accessTokenLifetimeSeconds: 600,
+      sessionAbsoluteLifetimeSeconds: 2592000,
+      sessionIdleLifetimeSeconds: 604800,
     });
   });
 
@@ -97,10 +110,17 @@ describe("Identity security configuration", () => {
       validateIdentitySecurityConfig({
         EMAIL_OUTBOX_ENCRYPTION_KEY: encryptionKey,
         AUTH_TRUSTED_ORIGINS: "https://shop.example, http://localhost:3000",
+        ...jwtConfig,
       }),
     ).toEqual({
       trustedOrigins: ["https://shop.example", "http://localhost:3000"],
       outboxEncryptionKey: Buffer.alloc(32),
+      jwtSigningKey: Buffer.alloc(32, 1),
+      jwtIssuer: "spacimore-api",
+      jwtAudience: "spacimore-web",
+      accessTokenLifetimeSeconds: 600,
+      sessionAbsoluteLifetimeSeconds: 2592000,
+      sessionIdleLifetimeSeconds: 604800,
     });
   });
 
@@ -127,6 +147,7 @@ describe("Identity security configuration", () => {
     try {
       validateIdentitySecurityConfig({
         EMAIL_OUTBOX_ENCRYPTION_KEY: encryptionKey,
+        ...jwtConfig,
         AUTH_TRUSTED_ORIGINS: value,
       });
     } catch (error) {

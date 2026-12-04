@@ -32,18 +32,36 @@ implementation details are not product approvals.
 
 | Entity | Core fields | Constraints and notes | Rollout |
 |---|---|---|---|
-| `User` | `id`, normalized `email`, optional normalized `phone`, `password_hash`, `status`, `email_verified_at`, `phone_verified_at`, timestamps, optional `deleted_at` | Unique normalized email; unique non-null normalized phone; hash passwords with Argon2id; avoid retaining raw credentials | MVP |
-| `AuthSession` | `id`, `user_id`, `refresh_token_hash`, `expires_at`, `revoked_at`, `created_at`, optional device metadata | FK to User; index user and expiry; rotate/revoke hashes, never raw refresh tokens | MVP when auth is implemented |
-| `Role` | `id`, stable `code`, `name`, `created_at` | Unique code; initial codes may include shopper, vendor, admin, support | MVP |
-| `UserRole` | `user_id`, `role_id`, `assigned_at`, optional `assigned_by_user_id` | **Approved:** many-to-many role assignment lets one user hold multiple roles. Composite unique/PK `(user_id, role_id)`; authorization always server-side | MVP |
-| `Vendor` | `id`, `owner_user_id`, `onboarding_type` (`INDIVIDUAL` or `REGISTERED_BUSINESS`), `status`, `display_name`, `legal_name`, `country_code`, timestamps | **Approved:** support individual and registered-business onboarding. One owner per vendor for MVP; unique owner ID; owner is an existing User, not a second account | MVP |
-| `VendorVerification` | `id`, `vendor_id`, `status`, `submitted_at`, `reviewed_at`, `reviewer_user_id`, `document_object_key`, limited `metadata` | FK to Vendor and reviewer; document contents kept in protected object storage; restrict access and retention | MVP if verification is launch-required |
-| `Store` | `id`, `vendor_id`, `name`, normalized `slug`, `country_code`, `status`, `description`, timestamps, optional `deleted_at` | **Approved:** a vendor may own multiple stores. Unique slug; FK to Vendor; country retained for future expansion; prevent new orders while inactive/deleted | MVP |
-| `Permission` | `id`, stable `code`, `description` | Unique code; add only when role-level authorization is insufficient | Later |
-| `RolePermission` | `role_id`, `permission_id` | Composite PK; explicit fine-grained authorization | Later |
-| `VendorMember` | `id`, `vendor_id`, `user_id`, `status`, `invited_by`, timestamps | Unique `(vendor_id, user_id)`; allows staff separate from vendor owner | Later |
+| `User` | `id UUID`, canonicalized `email VARCHAR(320)`, `status`, `email_verified_at`, timestamps, optional `anonymized_at` | **Approved:** email is registration/login identifier. Unique non-null email after deterministic normalization; no password hash on User. Proposed lifecycle: pending verification, active, suspended, anonymized | Identity foundation |
+| `PasswordCredential` | `user_id UUID`, `password_hash TEXT`, `password_changed_at`, `disabled_at`, timestamps | One-to-one User FK/PK; **approved:** Argon2id hash only, never plaintext; do not log or return hash | Identity foundation |
+| `VerificationChallenge` | `id`, `user_id`, `purpose`, `token_hash`, `expires_at`, `consumed_at`, `attempt_count`, `created_at` | FK to User; unique challenge hash; single-use purpose-bound email verification/password recovery; never store raw token | Identity foundation |
+| `AuthSession` | `id`, `user_id`, `created_at`, `last_seen_at`, `expires_at`, `revoked_at`, optional minimized device metadata | FK to User; one User has many sessions; index user/revocation/expiry; individual logout and logout-all revoke server-side | Identity foundation |
+| `RefreshToken` | `id`, `session_id`, `token_hash`, `issued_at`, `expires_at`, `consumed_at`, `revoked_at`, `replaced_by_token_id` | FK to AuthSession and composite self-FK on `(replaced_by_token_id, session_id)` to `(id, session_id)` ensures same-session lineage; unique hash and successor reference; **approved:** rotate and detect reuse using retained history, conditional updates, transaction, and session revocation; never store raw token | Identity foundation |
+| `Role` | `id`, stable `code`, `name`, `description`, `is_system`, timestamps | **Approved global staff roles only:** `SUPER_ADMIN`, `ADMIN`, `OPERATIONS`, `CUSTOMER_SUPPORT`; marketplace capabilities are specialized profiles, not roles | Identity foundation |
+| `Permission` | `id`, stable `code`, `description`, `is_system`, timestamps | Unique stable code; permissions describe staff actions, not marketplace profile or ownership | Identity foundation |
+| `RolePermission` | `role_id`, `permission_id`, `created_at` | Composite PK; system-managed mapping; permission matrix requires least-privilege review | Identity foundation |
+| `UserRole` | `id`, `user_id`, `role_id`, `assigned_by_user_id`, `assigned_at`, `revoked_by_user_id`, `revoked_at` | **Approved:** user may receive multiple global staff roles. Protected server-side assignment; partial unique index on active `(user_id, role_id)`; audit grants/revocations | Identity foundation |
+| `Business` | `id`, `legal_name`, `country_code`, `status`, `created_by_user_id`, timestamps | Shared legal/business identity, distinct from marketplace profiles. Registration identifiers/evidence await policy approval | Identity foundation |
+| `BusinessMembership` | `id`, `business_id`, `user_id`, `membership_role`, `status`, `invited_by_user_id`, `revoked_by_user_id`, `accepted_at`, `revoked_at`, timestamps | Many-to-many User/Business; membership role is scoped to one business; partial unique index for non-revoked pair; never implies ownership of all business resources | Identity foundation |
+| `AuditLog` | `id`, `actor_user_id`, `actor_type`, `action`, `target_type`, `target_id`, `occurred_at`, `request_id`, `outcome`, minimized `metadata JSONB` | Append-only; `USER` requires a non-null `actor_user_id`, `SYSTEM` requires null; actor FK is `RESTRICT`; indexed by target/time and actor/time; never include passwords, hashes, raw tokens, secrets, or full documents | Identity foundation |
+| `VendorProfile` | Future Goods-domain record: `id`, nullable `owner_user_id`, nullable `business_id`, onboarding type, status, timestamps | **Approved:** individual or registered-business vendor; user may own/associate with multiple profiles; future PostgreSQL CHECK requires exactly one owner FK. Not part of initial identity migration | Goods phase |
+| `VendorVerification` | `id`, vendor profile reference, `status`, `submitted_at`, `reviewed_at`, `reviewer_user_id`, `document_object_key`, limited `metadata` | Goods-domain verification scoped to vendor profile; document contents kept in protected object storage; restrict access and retention | Goods phase if required |
+| `Store` | `id`, `vendor_id`, `name`, normalized `slug`, `country_code`, `status`, `description`, timestamps, optional `deleted_at` | **Approved:** a vendor profile may own multiple stores. Unique slug; FK to Goods `VendorProfile` (called Vendor in some existing commerce proposals); country retained for future expansion; prevent new orders while inactive/deleted | MVP |
+| `VendorMember` | `id`, vendor profile/business scope, `user_id`, `status`, `invited_by`, timestamps | Future Goods-domain scoped membership; not a global role; business membership alone does not grant vendor-resource access | Later/policy dependent |
+
+For complete field descriptions, cardinality, lifecycle, delete behavior,
+refresh-token concurrency controls, and PostgreSQL-specific migration SQL, see
+[Identity Schema Design](./IDENTITY_SCHEMA_DESIGN.md).
 
 ## Product catalogue and inventory
+
+The catalogue and inventory architecture is defined in
+[Catalogue and Inventory Design](../product/CATALOGUE_AND_INVENTORY_DESIGN.md).
+That design supersedes older merged `Product`/store/SKU proposals: canonical
+catalogue products, vendor/store listings, variants, listing variants/SKUs,
+and inventory balances are separate records. The entities below are retained
+as a short compatibility summary and must not be implemented as a merged
+schema.
 
 | Entity | Core fields | Constraints and notes | Rollout |
 |---|---|---|---|
@@ -55,7 +73,27 @@ implementation details are not product approvals.
 | `Inventory` | `id`, `warehouse_id`, `product_id`, `available_quantity`, `reserved_quantity` if reservations adopted, `updated_at` | **Approved:** inventory tracked per product and warehouse. Unique `(warehouse_id, product_id)`; check quantities non-negative; atomic conditional updates | MVP |
 | `InventoryMovement` | `id`, `warehouse_id`, `product_id`, `quantity_delta`, `reason`, `source_type`, `source_id`, `created_at` | Append-only stock history; use if operational traceability is required at launch | Later/decision |
 | `ProductCategory` | `product_id`, `category_id`, `is_primary` | Join table for multi-category assignment; one primary category if introduced | Later |
-| `ProductVariant` | `id`, `product_id`, `sku`, `option_values`, `price_kobo`, `status` | Requires product/stock model expansion and unique variant SKU strategy | Later |
+
+### Canonical catalogue entities
+
+The deployed Prisma catalogue schema is normalized and supersedes the
+compatibility `Product` row above:
+
+- `CatalogProduct`: canonical marketplace identity, category, optional brand,
+  moderation/publication state, descriptions, GTIN/MPN and audit timestamps.
+- `CatalogProductVariant`: canonical variant of one catalogue product with
+  entity status and a product-scoped option signature.
+- `CatalogProductVariantOption`: one selected variation option per variant.
+- `CatalogProductAttributeValue`: normalized text, number, boolean or
+  single-select value for a canonical product.
+- `CatalogProductMultiOption`: normalized multi-select options for a canonical
+  product attribute value.
+- `CatalogProductMedia`: product or variant media metadata only; binary storage
+  is not part of the catalogue API. Its object key is stored in R2-backed
+  catalogue media records.
+- `ListingMedia`: listing-owned media metadata for a store listing. It supports
+  server-generated object keys, ordering and one primary image.
+| `ProductVariant` | `id`, `product_id`, `sku`, `option_values`, `price_kobo`, `status` | Implement for approved launch categories that require size, colour, model, or other selectable options; define variant SKU and stock ownership consistently | MVP where applicable |
 
 ## Customer and commerce
 
@@ -107,7 +145,7 @@ adjustment/refund records.
 
 | Entity | Core fields | Constraints and notes | Rollout |
 |---|---|---|---|
-| `AuditLog` | `id`, optional `actor_user_id`, actor type, action, target type/ID, occurred time, request/correlation ID, outcome, minimized metadata | Append-only; index `(target_type, target_id, occurred_at)` and actor/time; never include secrets/payment credentials | MVP for sensitive and financial operations |
+| `AuditLog` | `id`, actor type and corresponding `actor_user_id`, action, target type/ID, occurred time, request/correlation ID, outcome, minimized metadata | Append-only; USER actors require an ID and SYSTEM actors require NULL; actor FK is RESTRICT; index `(target_type, target_id, occurred_at)` and actor/time; never include secrets/payment credentials | MVP for sensitive and financial operations |
 | `Notification` | `id`, `user_id`, type, payload, read/delivered timestamps, created time | Payload must not carry secrets; index `(user_id, created_at)` | Later |
 | `NotificationDelivery` | `id`, `notification_id`, channel, status, provider reference, attempts, timestamps | Needed when actual delivery channels are implemented | Later |
 | `PlatformSetting` | `id`, stable key, typed value, updated_by_user_id, timestamps | No secret values; secrets belong in deployment secret manager; audit changes | Later or operational need |
@@ -128,6 +166,10 @@ product approval):
 - `Refund`: requested, pending, succeeded, failed, cancelled.
 - `Settlement`: requested/pending approval, approved, rejected, processing,
   paid, failed, cancelled.
+- `ProductListing`: moderation `DRAFT/SUBMITTED/APPROVED/REJECTED/SUSPENDED/
+  ARCHIVED`, publication `ACTIVE/INACTIVE/SUSPENDED/ARCHIVED`.
+- `ListingVariant`: `ACTIVE/INACTIVE/SUSPENDED/ARCHIVED`; `vendor_sku` is
+  unique per store and integer `base_price_kobo`/`sale_price_kobo` are BIGINT.
 
 Use database constraints for stable invariants (uniqueness, valid references,
 positive quantities, non-negative amounts, one debit/credit side). Enforce
